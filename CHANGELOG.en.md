@@ -5,6 +5,11 @@
 What changed in each version of Bots, newest first, and what to do after upgrading. Bots tells you when a new
 version is out ([Updates](docs/guide.en.md#updates)).
 
+## 0.27.4 — 2026-12-20
+
+- **Fix Windows bots that could still use PowerShell after Run commands & code was turned off.** The ability now covers both `bash` and `pwsh`, so turning it off also prevents PowerShell; CLI bots on Windows hosts that only provide `pwsh` can still use the command ability.
+  Existing bots' deny lists are not rewritten. If you had already turned this ability off before upgrading, turn it off again under that bot's **Profile → Abilities**, or deny `pwsh` under **Advanced**; new bots and bots whose ability you toggle after upgrading are unaffected.
+
 ## 0.27.3 — 2026-12-18
 
 - **A new bot starts with Manage Harness plugins off.** Bots hired from a team template always had it off, but a
