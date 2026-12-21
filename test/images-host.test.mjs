@@ -347,6 +347,15 @@ test('the image route serves the bytes the attachment store verified, and only i
   assert.equal((await serve('/__dsh_bots/image/unknown00000')).statusCode, 404);
 });
 
+test('Harness web routes stay anonymous for DSH 0.3 while the panel-only artifact view keeps required auth', () => {
+  for (const path of ['/__dsh_bots/state', '/__dsh_bots/catalog', '/__dsh_bots/messages', '/__dsh_bots/image']) {
+    const route = h.web.find((candidate) => candidate.path === path);
+    assert.equal(route?.auth, 'anonymous', path);
+  }
+  const artifactView = h.web.find((candidate) => candidate.path === '/__dsh_bots/local-artifacts/view');
+  if (artifactView) assert.equal(artifactView.auth, undefined, 'the panel-only artifact view keeps Harness required auth');
+});
+
 test('the phone port serves the panel’s routes and images once the web server is mounted (Bots 0.24)', async () => {
   const { readFileSync } = await import('node:fs');
   const found = JSON.parse(readFileSync(join(process.env.DSH_HOME, 'cache', 'bots', 'mobile.json'), 'utf8'));

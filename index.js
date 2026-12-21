@@ -8095,7 +8095,7 @@ export function apply(ctx, config, deps = {}) {
     const targets = [scope.webServer, mobile.registry];
     const web = { register: (route) => {
       // What comes through Harness's server is the panel, shown somewhere: noted, so the phone is not buzzed meanwhile.
-      const seen = { ...route, handler: (req, res) => ((panelSeenAt = nowMs()), route.handler(req, res)) };
+      const seen = { ...route, auth: route.auth ?? 'anonymous', handler: (req, res) => ((panelSeenAt = nowMs()), route.handler(req, res)) };
       const offs = targets.map((t) => t.register(t === scope.webServer ? seen : route));
       return () => offs.forEach((off) => typeof off === 'function' && off());
     } };
