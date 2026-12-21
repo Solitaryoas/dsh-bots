@@ -37,7 +37,7 @@ import { fileURLToPath } from 'node:url';
 import { createHash, randomUUID } from 'node:crypto';
 
 import { createLocalArtifacts, localOrigin, nativeAvailable, viewerAllowed } from './lib/local-artifacts.mjs';
-import { createStore, initialsOf, slugify, SKILL_RE, PALETTE, MAX_SKILLS, MAX_SKILLS_ON } from './lib/store.mjs';
+import { createStore, initialsOf, slugify, SKILL_RE, PALETTE, MAX_SKILLS, MAX_SKILLS_ON, CHAT_KEY_RE } from './lib/store.mjs';
 import { artifactOrigin, catalog as appCatalog, CATEGORIES, COMPUTER_USE, IMAGES_PLUGIN, mcpConfigFor } from './lib/apps.mjs';
 import { botsUsing, connectedApps, createAppStore, isChannelApp, MAX_CONNECTIONS, maskApp, unmaskApp } from './lib/app-store.mjs';
 import { planAppsMigration } from './lib/apps-migration.mjs';
@@ -50,7 +50,7 @@ import { createUnfurler } from './lib/unfurl.mjs';
 import { isLogoName, withLogo } from './lib/logos.mjs';
 import { SECRET_MASK, askNoticeText, CHANNEL_LABELS, channelEntry, channelIssue, createChannels, credentialsOf, threadNote, turnFailedText } from './lib/channels.mjs';
 import { clipLine, createActivity, scrub } from './lib/activity.mjs';
-import { describeTiming, dmBody, dmHeader, isNoReply, NO_REPLY, noWaitReason, personaText, reportsGoDirect, ROUTER_DENY, textOf, timingFrom, timingOfEntry } from './lib/prompt.mjs';
+import { describeTiming, dmBody, dmHeader, isNoReply, NO_REPLY, noWaitReason, personaText, reasoningOf, reportsGoDirect, ROUTER_DENY, textOf, timingFrom, timingOfEntry } from './lib/prompt.mjs';
 import { MAX_TEAMS, createSettings, normalizeTeamMeta } from './lib/settings.mjs';
 import { createPriceCatalog, priceOf } from './lib/prices.mjs';
 import { createLedger, promptTokens, report, ticketUsage, todayByBot, usageRow } from './lib/usage.mjs';
@@ -147,6 +147,8 @@ const CHAT_FILES_DIR = 'chat-files';
 /** The largest request body a route takes; an image upload (base64, Bots 0.17) may be larger. */
 const MAX_BODY = 4 * 1024 * 1024;
 const MAX_IMAGE_UPLOAD = 40 * 1024 * 1024;
+/** fork patch: how much reasoning text one reply keeps (store.log caps text separately). */
+const REASONING_MAX = 20_000;
 /**
  * Relays about a ticket, by the kind in their message id (`bots:<kind>:<ticketId>:…`). These are
  * inputs of the requester's turn: the ticket's origin Thread joins it (replies to the person go there).
@@ -460,7 +462,9 @@ export function apply(ctx, config, deps = {}) {
     const d = discussions.bySession(sessionId);
     if (d) return store.get(d.botId);
     const t = ticketOf(sessionId);
-    return t ? store.get(t.botId) : undefined;
+    if (t) return store.get(t.botId);
+    // An external chat's Session (fork patch): the bot that answers in it.
+    return store.list().find((bot) => Object.values(bot.chats ?? {}).includes(sessionId));
   }
   /** Whether `sessionId` is `bot`'s home, or a discussion forked from its conversation (it talks to the person like the home). */
   const isHomeOf = (bot, sessionId) => Boolean(bot && sessionId) && (bot.sessionId === sessionId || discussions.bySession(sessionId)?.botId === bot.id);
@@ -591,7 +595,7 @@ export function apply(ctx, config, deps = {}) {
     }
   }
 
-  function install(agent, bot) {
+  async function install(agent, bot) {
     const actx = agent.ctx;
     const sessionId = agent.session.id;
     // A ticket Session is its executing bot working on one task; the persona says so.
@@ -641,11 +645,15 @@ export function apply(ctx, config, deps = {}) {
     if (apps.length > 0 && mcpClient && typeof actx.plugin === 'function') {
       for (const app of apps) {
         try {
-          const fiber = actx.plugin(mcpClient, mcpConfigOf(app, bot));
+          // 连接就绪没有上限时，一个装死的 app 会拖住所有新会话；20 秒后放行，这条会话按缺工具跑。
+          const mounted = actx.plugin(mcpClient, mcpConfigOf(app, bot));
+          const fiber = await Promise.race([
+            mounted,
+            new Promise((_, reject) => { const timer = setTimeout(() => reject(new Error('mcp startup timeout (20s)')), 20_000); timer.unref?.(); }),
+          ]);
           appNames.push(app.serverName);
           if (app.template === 'open-agent-artifacts') artifacts = true;
           disposers.push(() => fiber?.dispose?.());
-          Promise.resolve(fiber).catch((error) => ctx.logger?.warn?.(`bots: app ${app.serverName} for @${bot.handle}: ${error?.message ?? error}`));
         } catch (error) {
           // An app missing a required key stays off for this run; the panel says what it needs.
           ctx.logger?.warn?.(`bots: app ${app.serverName} for @${bot.handle}: ${error?.message ?? error}`);
@@ -708,7 +716,7 @@ export function apply(ctx, config, deps = {}) {
     installed.set(sessionId, { agent, signature: signatureOf(bot, sessionId), disposers });
   }
 
-  function reconcile(agent) {
+  async function reconcile(agent) {
     const sessionId = agent?.session?.id;
     if (!sessionId) return;
     const bot = botOfSession(sessionId);
@@ -719,7 +727,7 @@ export function apply(ctx, config, deps = {}) {
     }
     if (rec && rec.agent === agent && rec.signature === signatureOf(bot, sessionId)) return;
     if (rec) uninstall(sessionId);
-    install(agent, bot);
+    await install(agent, bot);
   }
 
   const agents = () => {
@@ -729,13 +737,13 @@ export function apply(ctx, config, deps = {}) {
       return undefined;
     }
   };
-  ctx.inject?.(['agents'], (scope) => {
-    scope.on('agent/created', ({ agent }) => reconcile(agent));
+  ctx.inject?.(['agents'], async (scope) => {
+    scope.on('agent/created', async ({ agent }) => { await reconcile(agent); });
     scope.on('agent/disposed', (payload) => {
       const id = payload?.agent?.session?.id ?? payload?.agent?.id;
       if (id && installed.get(id)?.agent === payload?.agent) installed.delete(id);
     });
-    for (const agent of scope.agents.list?.() ?? []) reconcile(agent);
+    for (const agent of scope.agents.list?.() ?? []) await reconcile(agent);
   });
   ctx.effect(
     () =>
@@ -781,8 +789,17 @@ export function apply(ctx, config, deps = {}) {
     }
   }
 
-  /** The folder a bot's own conversation works in: its configured one, or the shared Bots workspace. */
+  /** The folder a bot's own conversation works in: its own (`workdir`, fork patch), its configured one, or the shared Bots workspace. */
   function botFolder(bot) {
+    const own = typeof bot?.workdir === 'string' ? bot.workdir.trim() : '';
+    if (own) {
+      try {
+        mkdirSync(own, { recursive: true });
+      } catch {
+        // Unwritable: the shared workspace below.
+      }
+      if (isDirectory(own)) return own;
+    }
     const configured = bot && cfg.workdirs?.[bot.handle];
     const folder = typeof configured === 'string' ? configured.trim() : '';
     return folder && isDirectory(folder) ? folder : workdir;
@@ -881,6 +898,79 @@ export function apply(ctx, config, deps = {}) {
     return found.agent;
   }
 
+  /** Sessions of external chats being made now, one promise per (bot, chat): two sends at once make one (fork patch). */
+  const chatSessions = new Map();
+  /**
+   * The Session one external chat is answered in (fork patch): the one it had, or a fresh one mapped to it.
+   * A Session Harness has archived is gone and made again. Its creation finds the bot, so `reconcile` applies
+   * the persona; nothing is applied here.
+   */
+  async function agentForChat(bot, chatKey) {
+    const controller = service(ctx, 'sessionController');
+    if (!controller) throw new Error('bot conversations need the Web profile (no session controller here)');
+    const key = `${bot.id}|${chatKey}`;
+    const pending = chatSessions.get(key);
+    if (pending) return pending;
+    const job = (async () => {
+      const live = store.get(bot.id) ?? bot;
+      const known = live.chats?.[chatKey];
+      if (known) {
+        const found = await controller.resolveAgent(known).catch((error) => ({ error }));
+        if (found && !('error' in found)) return found.agent;
+      }
+      const sessionId = `session-${randomUUID()}`;
+      // Mapped before the Agent exists, as `createSession` does: its creation already finds the bot.
+      store.patch(bot.id, { chats: { ...(live.chats ?? {}), [chatKey]: sessionId } });
+      try {
+        const place = await botPlace(live);
+        const created = await controller.create({ sessionId, ...place });
+        const id = created?.sessionId ?? sessionId;
+        if (id !== sessionId) store.patch(bot.id, { chats: { ...(store.get(bot.id)?.chats ?? {}), [chatKey]: id } });
+        const agent = agents()?.get?.(id) ?? (await controller.resolveAgent(id)).agent;
+        if (!agent) throw new Error('the chat Session could not be opened');
+        return agent;
+      } catch (error) {
+        const chats = { ...(store.get(bot.id)?.chats ?? {}) };
+        delete chats[chatKey];
+        store.patch(bot.id, { chats });
+        throw error;
+      }
+    })().finally(() => chatSessions.delete(key));
+    chatSessions.set(key, job);
+    return job;
+  }
+  /** A fresh Session for one external chat (fork patch): the one it had is archived. Returns the new id. */
+  async function newChatTopic(bot, chatKey) {
+    const controller = service(ctx, 'sessionController');
+    if (!controller) throw new Error('bot conversations need the Web profile (no session controller here)');
+    const prev = store.get(bot.id)?.chats?.[chatKey];
+    if (prev && agents()?.get?.(prev)?.status === 'running') throw new Error(`${bot.name} is still working in this chat; start a new topic when it is done`);
+    const sessionId = `session-${randomUUID()}`;
+    store.patch(bot.id, { chats: { ...(store.get(bot.id)?.chats ?? {}), [chatKey]: sessionId } });
+    try {
+      const place = await botPlace(store.get(bot.id) ?? bot);
+      const created = await controller.create({ sessionId, ...place });
+      if (created?.sessionId && created.sessionId !== sessionId) store.patch(bot.id, { chats: { ...(store.get(bot.id)?.chats ?? {}), [chatKey]: created.sessionId } });
+    } catch (error) {
+      const chats = { ...(store.get(bot.id)?.chats ?? {}) };
+      if (prev) chats[chatKey] = prev;
+      else delete chats[chatKey];
+      store.patch(bot.id, { chats });
+      throw error;
+    }
+    const next = store.get(bot.id)?.chats?.[chatKey] ?? sessionId;
+    if (prev && prev !== next) {
+      uninstall(prev);
+      forgetSession(prev);
+      try {
+        await service(ctx, 'workspaceRegistry')?.archiveSession?.(prev);
+      } catch (error) {
+        ctx.logger?.warn?.(`bots: archiving the last topic of @${bot.handle} in a chat: ${error?.message ?? error}`);
+      }
+    }
+    return next;
+  }
+
   async function flush(agent) {
     try {
       await ctx.get('sessions')?.flush?.(agent.session);
@@ -967,6 +1057,8 @@ export function apply(ctx, config, deps = {}) {
   function staleSquadMemory(squad, writer) {
     for (const [sid, cached] of memoText) if (cached.squad === squad && sid !== writer) staleMemory(sid);
   }
+  /** Per-user expert bots (handle `u<10 hex>-<short>`): their memory must not read or write team scope. */
+  const isUserBot = (bot) => /^u[0-9a-f]{10}-/.test(String(bot?.handle ?? ''));
   function memoryTextFor(sessionId) {
     const bot = botOfSession(sessionId);
     const squad = squadOf(bot);
@@ -978,7 +1070,7 @@ export function apply(ctx, config, deps = {}) {
       // A task filed under a project reads that project's notes too (Bots 0.16).
       const t = ticketOf(sessionId);
       const p = t?.projectId ? projects.get(t.projectId) : undefined;
-      text = bot ? memory.promptFor(bot, { tz: tzMinutes(), ...(p ? { project: { id: p.id, key: p.key, name: p.name } } : {}) }) : '';
+      text = bot ? memory.promptFor(bot, { tz: tzMinutes(), shared: !isUserBot(bot), ...(p ? { project: { id: p.id, key: p.key, name: p.name } } : {}) }) : '';
     } catch {
       text = '';
     }
@@ -1167,7 +1259,7 @@ export function apply(ctx, config, deps = {}) {
         const parsed = parseJsonReply(r.text) ?? {};
         summary = String(parsed.summary ?? '').trim();
         if (Array.isArray(parsed.notes) && parsed.notes.length) memory.edit(bot.id, parsed.notes, { source: 'auto' });
-        if (Array.isArray(parsed.team) && parsed.team.length) memory.edit('team', parsed.team, { source: 'auto' });
+        if (Array.isArray(parsed.team) && parsed.team.length) memory.edit(isUserBot(bot) ? bot.id : 'team', parsed.team, { source: 'auto' });
         if (squad && sameSquad() && Array.isArray(parsed.squad) && parsed.squad.length) {
           memory.edit(squadScope(squad.id), parsed.squad, { source: 'auto' });
           staleSquadMemory(squad.id, task.s);
@@ -2232,20 +2324,21 @@ export function apply(ctx, config, deps = {}) {
    * of that message (Bots 0.10, `threadSend`). `about`: the card whose page it was written on (the
    * dispatcher reads which card it is; it is no command). Returns `{sessionId, message?}`.
    */
-  async function userSend(target, text, { replyTo = '', card = null, cardAfter = [], about = null, images: refs = [], files = [] } = {}) {
+  async function userSend(target, text, { replyTo = '', card = null, cardAfter = [], about = null, images: refs = [], files = [], agent: bound = null } = {}) {
     let body = String(text ?? '').trim();
     if (body === '' && !refs.length && !files.length) throw new Error('text must not be empty');
     const ref = String(replyTo ?? '').trim();
     if (ref) return threadSend(store.get(target.id) ?? target, body, ref, refs, files);
-    // A card started from the board (Bots 0.12) is a request, never a command.
-    const cmd = card || about ? null : TOPIC_COMMAND.exec(body);
+    // A card started from the board (Bots 0.12) is a request, never a command; neither is a message to an
+    // external chat (fork patch, `bound`): that Session is not the bot's home, so `/new` and rotation do not apply.
+    const cmd = card || about || bound ? null : TOPIC_COMMAND.exec(body);
     if (cmd) {
       const sessionId = await newTopic(target, 'manual');
       body = body.slice(cmd[0].length).trim();
       if (!body && !refs.length && !files.length) return { sessionId };
-    } else await autoTopic(store.get(target.id) ?? target, 'user');
+    } else if (!bound) await autoTopic(store.get(target.id) ?? target, 'user');
     const bot = store.get(target.id) ?? target;
-    const agent = await agentOf(bot);
+    const agent = bound ?? (await agentOf(bot));
     const sid = agent.session.id;
     // A message to the dispatcher that starts with a card's reference goes to that card's task (Bots 0.13).
     const lead = !card && !about && isRouterHome(bot, sid) ? leadingCard(body) : null;
@@ -3958,7 +4051,7 @@ export function apply(ctx, config, deps = {}) {
     if (plan.mode === 'thread' && plan.target?.kind !== 'panel' && channels.sendsFiles(plan.target)) {
       for (let files = unshownFiles(sessionId, { own: true }); files.length; files = unshownFiles(sessionId, { own: true })) {
         const sent = channels.noteReply(sessionId, '', undefined, { files });
-        store.log({ from: bot.id, to: 'user', chat: bot.id, text: '', kind: 'reply', ...(sent ? { via: sent.kind, thread: sent.threadKey } : { thread: homeThreadOf(sessionId), notSent: true }), delivered: files });
+        store.log({ from: bot.id, to: 'user', chat: bot.id, sid: sessionId, text: '', kind: 'reply', ...(sent ? { via: sent.kind, thread: sent.threadKey } : { thread: homeThreadOf(sessionId), notSent: true }), delivered: files });
       }
       return;
     }
@@ -3966,7 +4059,7 @@ export function apply(ctx, config, deps = {}) {
     const thread = here || homeThreadOf(sessionId);
     const topic = isPanelThread(thread) ? panelTopicOf(thread) : '';
     for (let files = unshownFiles(sessionId, { own: true }); files.length; files = unshownFiles(sessionId, { own: true })) {
-      store.log({ from: bot.id, to: 'user', chat: bot.id, text: '', kind: 'reply', thread, ...(topic ? { topic } : {}), ...(here ? {} : { notSent: true }), delivered: files });
+      store.log({ from: bot.id, to: 'user', chat: bot.id, sid: sessionId, text: '', kind: 'reply', thread, ...(topic ? { topic } : {}), ...(here ? {} : { notSent: true }), delivered: files });
     }
   }
   /** A file handed over, by where Harness recorded it: on a message of the timeline, or on a task's report. */
@@ -4009,7 +4102,7 @@ export function apply(ctx, config, deps = {}) {
     }
     const thread = sent ? sent.threadKey : homeThreadOf(sessionId);
     const topic = isPanelThread(thread) ? panelTopicOf(thread) : '';
-    const logged = store.log({ from: bot.id, to: 'user', chat: bot.id, text, kind: 'reply', error: detail, ...(sent && sent.kind !== 'panel' ? { via: sent.kind } : {}), ...(thread ? { thread } : {}), ...(topic ? { topic } : {}) });
+    const logged = store.log({ from: bot.id, to: 'user', chat: bot.id, sid: sessionId, text, kind: 'reply', error: detail, ...(sent && sent.kind !== 'panel' ? { via: sent.kind } : {}), ...(thread ? { thread } : {}), ...(topic ? { topic } : {}) });
     if (bot.sessionId === sessionId) discussions.anchor(messageRef(logged.id), { sessionId, seq: event.seq });
   }
   /** A tool call's arguments as an object (`argsRaw` or Harness's `arguments`, a JSON string). */
@@ -4054,6 +4147,35 @@ export function apply(ctx, config, deps = {}) {
   const reminded = new Map();
   /** sessionId → the seq of its latest event: where a tool's chat message was said, as an anchor. */
   const lastSeq = new Map();
+  /**
+   * fork patch: sessionId → the reasoning draft of its running turn. Harness streams
+   * provider reasoning on `agent/assistant-stream`; the panel and /session/status show it
+   * while the bot is thinking, and the reply in store.log carries the final text.
+   */
+  const reasoningDraft = new Map();
+  ctx.on('agent/assistant-stream', ({ agent, frame }) => {
+    const sessionId = String(agent?.id ?? '');
+    if (!sessionId || !frame) return;
+    if (frame.type === 'start') {
+      reasoningDraft.set(sessionId, { text: '', at: Date.now() });
+      return;
+    }
+    if (frame.type === 'end') return;
+    const chunk = frame.chunk;
+    if (!chunk) return;
+    if (chunk.type === 'reasoning-delta') {
+      if (!chunk.text) return;
+      const draft = reasoningDraft.get(sessionId) ?? { text: '', at: Date.now() };
+      draft.text += chunk.text;
+      draft.at = Date.now();
+      if (draft.text.length > REASONING_MAX) draft.text = draft.text.slice(-REASONING_MAX);
+      reasoningDraft.set(sessionId, draft);
+    } else if (chunk.type === 'block-end' && chunk.block?.type !== 'reasoning') {
+      // The answer (or a tool call) started: the reasoning part is done, keep the text for the panel.
+      return;
+    }
+  });
+  ctx.effect(() => () => reasoningDraft.clear(), 'bots: reasoning drafts');
   ctx.on('session/event', (session, event) => {
     if (Number.isSafeInteger(event?.seq) && session?.id) lastSeq.set(session.id, event.seq);
     // A thread's Session starts with its source's events; should Harness ever report them, they were logged already.
@@ -4200,6 +4322,8 @@ export function apply(ctx, config, deps = {}) {
         }
         // NO_REPLY: the bot had nothing to say (an empty answer is an error in Harness), so nothing is shown or sent.
         const text = calls.length > 0 || isNoReply(textOf(content)) ? '' : textOf(content);
+        // fork patch: keep the provider reasoning with the reply so a reloaded history can show it.
+        const reasoning = reasoningOf(content).slice(0, REASONING_MAX);
         const why = trigger.get(session.id);
         // Shown in the bot's chat: what it says to the user. Hidden: acknowledging a schedule notice,
         // the closing words of a turn that answered a bot by DM, and those of a turn whose only inputs
@@ -4229,7 +4353,8 @@ export function apply(ctx, config, deps = {}) {
           const topic = isPanelThread(thread) ? panelTopicOf(thread) : '';
           // Marked as sent nowhere while a chat of the turn still waits for its answer.
           const choices = plan.mode === 'choose' && unanswered.length ? plan.origins.filter((o) => o.kind !== 'panel').map((o) => o.threadKey) : [];
-          const logged = store.log({ from: bot.id, to: 'user', chat: bot.id, text, kind: 'reply', ...(sent && sent.kind !== 'panel' ? { via: sent.kind } : {}), ...(thread ? { thread } : {}), ...(topic ? { topic } : {}), ...(choices.length ? { notSent: true, choices } : {}), ...deliveredField(files) });
+          // `sid` names the Session it answered in (fork patch): a chat then reads its own messages, not its bot's others.
+          const logged = store.log({ from: bot.id, to: 'user', chat: bot.id, sid: session.id, text, kind: 'reply', ...(reasoning ? { thinking: reasoning } : {}), ...(sent && sent.kind !== 'panel' ? { via: sent.kind } : {}), ...(thread ? { thread } : {}), ...(topic ? { topic } : {}), ...(choices.length ? { notSent: true, choices } : {}), ...deliveredField(files) });
           if (home) {
             discussions.anchor(messageRef(logged.id), at);
             if (sent && sent.kind !== 'panel') discussions.anchor(sent.threadKey, at);
@@ -4239,6 +4364,8 @@ export function apply(ctx, config, deps = {}) {
         // Files the bot handed over (Harness's `present`, Bots 0.22): shown with its answer.
         notePresented(session.id, deliveredOf(session.id, event));
       } else if (event.type === 'turn/end') {
+        // fork patch: the draft belonged to this turn; the reply (if any) already carried it.
+        reasoningDraft.delete(session.id);
         // Before the turn's chats are forgotten: a turn that failed says so where its answer would have gone.
         failedTurnNotice(bot, session.id, event);
         // And files it handed over that no answer carried are shown on their own.
@@ -4625,6 +4752,17 @@ export function apply(ctx, config, deps = {}) {
         service(ctx, 'workspaceRegistry')?.archiveSession?.(bot.sessionId);
       } catch {
         // The conversation stays where it is.
+      }
+    }
+    // Its chats' Sessions too (fork patch): nobody answers in them once the bot is gone.
+    for (const sid of new Set(Object.values(bot.chats ?? {}))) {
+      if (!sid || sid === bot.sessionId) continue;
+      uninstall(sid);
+      forgetSession(sid);
+      try {
+        await service(ctx, 'workspaceRegistry')?.archiveSession?.(sid);
+      } catch {
+        // Archived at the next upkeep, or left as it is.
       }
     }
     // Its threads go with it.
@@ -5857,7 +5995,9 @@ export function apply(ctx, config, deps = {}) {
       output: { schema: anyValue, render: (_a, v) => text(v.text), presentationMeta: (_a, v) => lossless({ note: v.note, scope: v.scope }) },
       execute: async (args, exec) => {
         const { sessionId, bot: me } = actor(exec);
-        const scope = args.scope === 'team' || args.scope === 'squad' ? args.scope : args.scope === 'project' || args.project ? 'project' : 'self';
+        let scope = args.scope === 'team' || args.scope === 'squad' ? args.scope : args.scope === 'project' || args.project ? 'project' : 'self';
+        // A per-user expert bot keeps its notes to itself: team scope would leak one customer's facts to another.
+        if (me && isUserBot(me)) scope = 'self';
         if (scope === 'self' && !me) throw new Error("only a bot has its own memory; use scope 'team' to save a note every bot reads");
         // A project's memory (Bots 0.16): the one named, else the project this task is filed under.
         let proj;
@@ -5892,6 +6032,7 @@ export function apply(ctx, config, deps = {}) {
         const { bot: me, sessionId } = actor(exec);
         const id = String(args.id);
         const scope = args.scope ?? (id.startsWith('t-') ? 'team' : id.startsWith('s-') ? 'squad' : id.startsWith('p-') ? 'project' : 'self');
+        if (me && isUserBot(me) && scope !== 'self') throw new Error('a per-user expert may only forget its own notes');
         if (scope === 'self' && !me) throw new Error('only a bot has its own memory');
         // A project note (Bots 0.16) is found in whichever project holds it.
         const key = scope === 'squad' ? ownSquadScope(me) : scope === 'team' ? 'team' : scope === 'project' ? memory.projectIds().find((pid) => memory.notes(pid).some((n) => n.id === id)) ?? '' : me.id;
@@ -5917,15 +6058,18 @@ export function apply(ctx, config, deps = {}) {
         // of the projects' notes (Bots 0.16), its own project's. Elsewhere every project's.
         const mine = ticketOf(sessionId);
         const r = memory.search(args.query, { bot: me?.id ?? '', squad: squadOf(me), projects: mine ? (mine.projectId ? [mine.projectId] : []) : memory.projectIds() });
+        const onlySelf = Boolean(me && isUserBot(me));
+        const notes = onlySelf ? r.notes.filter((n) => n.scope === 'self') : r.notes;
+        const journal = onlySelf ? r.journal.filter((j) => j.bot === me.id) : r.journal;
         const tz = tzMinutes();
         const when = (ms) => new Date(ms + tz * 60_000).toISOString().slice(0, 16).replace('T', ' ');
         const scope = mine ? ticketScope(mine, tickets, { paired: askedByPaired }).ids : null;
         const found = searchTickets(args.query, tickets.list().filter((t) => !scope || scope.has(t.id)));
-        const journal = scope ? r.journal.filter((j) => j.ticket && scope.has(j.ticket)) : r.journal;
-        const digests = scope ? [] : r.digests;
+        const visibleJournal = scope ? journal.filter((j) => j.ticket && scope.has(j.ticket)) : journal;
+        const digests = scope || onlySelf ? [] : r.digests;
         const lines = [
-          ...r.notes.map((n) => `[${n.id}] (${n.scope === 'squad' ? 'your squad' : n.scope === 'team' ? 'team' : n.scope === 'project' ? `project ${projects.get(n.project)?.key ?? '?'}` : 'yours'}) ${n.text}${n.until ? ` (until ${n.until})` : ''}`),
-          ...journal.map((j) => `${when(j.at)} @${store.get(j.bot)?.handle ?? 'removed'}: ${j.summary || j.title}${j.ticket ? ` (task ${j.ticket})` : ''}`),
+          ...notes.map((n) => `[${n.id}] (${n.scope === 'squad' ? 'your squad' : n.scope === 'team' ? 'team' : n.scope === 'project' ? `project ${projects.get(n.project)?.key ?? '?'}` : 'yours'}) ${n.text}${n.until ? ` (until ${n.until})` : ''}`),
+          ...visibleJournal.map((j) => `${when(j.at)} @${store.get(j.bot)?.handle ?? 'removed'}: ${j.summary || j.title}${j.ticket ? ` (task ${j.ticket})` : ''}`),
           ...digests.map((d) => `Digest ${d.date}: ${d.text.slice(0, 600)}`),
           ...found.map((f) => `Task ${f.ticket.id} (${handleOf(f.ticket.botId)}, ${stageOf(f.ticket)}): ${f.ticket.title}${f.where === 'report' ? ` — ${f.status} report: ${f.snippet}` : ''} [bot_recall "ticket/${f.ticket.id}"]`),
         ];
@@ -7334,6 +7478,8 @@ export function apply(ctx, config, deps = {}) {
         const input = { ...(body.bot ?? {}) };
         delete input.sessionId;
         delete input.status;
+        // Its chats are made and ended by the chat routes (fork patch), never by a panel edit.
+        delete input.chats;
         if (prev?.avatar?.kind === 'image' && input.avatar?.kind === 'image') input.avatar = { ...input.avatar, url: prev.avatar.url };
         // Its apps are connected and disconnected on their own (`apps/connect`, Bots 0.23).
         delete input.apps;
@@ -7373,8 +7519,46 @@ export function apply(ctx, config, deps = {}) {
       post: async (body) => {
         const bot = store.get(String(body.to ?? ''));
         if (!bot) return { ok: false, reason: 'no such bot' };
-        const sent = await userSend(bot, body.text, { replyTo: String(body.replyTo ?? ''), images: imageRefs(body.images), files: resolveFiles(botFolder(bot), body.files) });
+        // A chat (fork patch) is answered in its own Session; without one the bot's home is, as before.
+        const chat = String(body.chat ?? '').trim();
+        if (chat && !CHAT_KEY_RE.test(chat)) return { ok: false, reason: 'chat must be 1-64 letters, digits, _ or -' };
+        const agent = chat ? await agentForChat(bot, chat) : null;
+        const sent = await userSend(bot, body.text, { replyTo: String(body.replyTo ?? ''), images: imageRefs(body.images), files: resolveFiles(botFolder(bot), body.files), ...(agent ? { agent } : {}) });
         return { ok: true, sessionId: sent.sessionId, ...(sent.message ? { message: sent.message } : {}) };
+      },
+    },
+    // The Session of a bot's home or of one chat, and whether it is working (fork patch): a caller asking
+    // before it sends. An unknown bot or chat gives an empty id, never an error.
+    'session/status': {
+      get: (url) => {
+        const bot = store.get(url.searchParams.get('bot') ?? '');
+        const chat = (url.searchParams.get('chat') ?? '').trim();
+        const sessionId = bot ? String((chat ? bot.chats?.[chat] : bot.sessionId) ?? '') : '';
+        const running = Boolean(sessionId) && agents()?.get?.(sessionId)?.status === 'running';
+        // fork patch: the reasoning streamed so far, so a poller can show the bot thinking.
+        const draft = sessionId ? reasoningDraft.get(sessionId) : undefined;
+        return { ok: true, sessionId, running, ...(draft?.text ? { thinking: draft.text, thinkingAt: draft.at } : {}) };
+      },
+    },
+    // Forget one chat of a bot (fork patch): its Session is archived and its key dropped; deleting it twice is fine.
+    'chat/delete': {
+      post: async (body) => {
+        const bot = store.get(String(body.bot ?? ''));
+        if (!bot) return { ok: false, reason: 'no such bot' };
+        const chat = String(body.chat ?? '').trim();
+        const sid = chat ? bot.chats?.[chat] : undefined;
+        if (!sid) return { ok: true };
+        const chats = { ...(bot.chats ?? {}) };
+        delete chats[chat];
+        store.patch(bot.id, { chats });
+        uninstall(sid);
+        forgetSession(sid);
+        try {
+          await service(ctx, 'workspaceRegistry')?.archiveSession?.(sid);
+        } catch {
+          // Archived at the next upkeep, or left as it is.
+        }
+        return { ok: true };
       },
     },
     // The files the composer's picker offers: those of the folder a bot's conversation (`bot`), a task
@@ -7557,6 +7741,10 @@ export function apply(ctx, config, deps = {}) {
       post: async (body) => {
         const bot = store.get(String(body.id ?? ''));
         if (!bot) return { ok: false, reason: 'no such bot' };
+        const chat = String(body.chat ?? '').trim();
+        if (chat && !CHAT_KEY_RE.test(chat)) return { ok: false, reason: 'chat must be 1-64 letters, digits, _ or -' };
+        // A chat's next topic (fork patch) is a new Session of that chat; the bot's home is left as it was.
+        if (chat) return { ok: true, sessionId: await newChatTopic(bot, chat) };
         return { ok: true, sessionId: await newTopic(bot, 'manual') };
       },
     },
@@ -7587,8 +7775,20 @@ export function apply(ctx, config, deps = {}) {
    */
   function messagesView(url) {
     const bot = url.searchParams.get('bot') ?? '';
+    const chat = (url.searchParams.get('chat') ?? '').trim();
     const topic = url.searchParams.get('topic') ?? '';
     const limit = Number(url.searchParams.get('limit')) || (topic ? 500 : 200);
+    if (chat) {
+      // One chat's own messages (fork patch): what the person said there and what the bot answered there.
+      // `chat` is the chat key, or the Session id itself once a chat has one.
+      const own = String(store.get(bot)?.chats?.[chat] ?? chat);
+      const items = store
+        .messages({ bot, limit: 2000, roots: false })
+        .filter((m) => String(m.sid ?? '') === own)
+        .slice(-limit)
+        .map(messageView);
+      return { items, threads: {} };
+    }
     if (topic) {
       const items = store.messages({ bot, limit, topic }).map(messageView);
       const replies = store.replies(bot, [topic]);
