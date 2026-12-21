@@ -138,7 +138,12 @@ function fakeHarness() {
     },
     get: (name) => services[name],
     inject(names, fn) {
-      if (names.includes('webServer')) return fn({ webServer: { register: (r) => (web.push(r), () => {}) }, effect: (f) => f() });
+      if (names.includes('webServer')) {
+        const webServer = { register: (route) => (web.push(route), () => {}) };
+        const scope = { effect: (fn) => fn() };
+        Object.defineProperty(scope, 'webServer', { get: () => new Proxy(webServer, {}) });
+        return fn(scope);
+      }
       fn({ ...ctx, agents: services.agents });
     },
     logger: { warn() {}, info() {}, debug() {} },
